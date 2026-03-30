@@ -5,10 +5,12 @@ import FileUploader from '@/components/FileUploader';
 import AnalysisResults from '@/components/AnalysisResults';
 import OptimizationPanel from '@/components/OptimizationPanel';
 import PricingSection from '@/components/PricingSection';
+import { useAuth } from '@/components/AuthProvider';
 import { analyzeGCode, GCodeStats } from '@/app/lib/gcode-parser';
 import { optimizeGCode, OptimizationResult, FREE_OPTIONS, PRO_OPTIONS, PREMIUM_OPTIONS } from '@/app/lib/gcode-optimizer';
 import { analyzeSTL, analyzeOBJ, STLStats, OBJStats } from '@/app/lib/file-analyzer';
-import { Tier, TIERS } from '@/app/lib/tiers';
+import { TIERS } from '@/app/lib/tiers';
+import { EXPIRY_DAYS } from '@/app/lib/storage';
 
 type FileType = 'gcode' | 'stl' | 'obj' | 'unknown';
 
@@ -21,7 +23,7 @@ function getFileType(name: string): FileType {
 }
 
 export default function Home() {
-  const [tier] = useState<Tier>('free');
+  const { user, session, tier, loading: authLoading } = useAuth();
   const [isProcessing, setIsProcessing] = useState(false);
   const [fileName, setFileName] = useState('');
   const [fileType, setFileType] = useState<FileType>('unknown');
@@ -29,12 +31,14 @@ export default function Home() {
   const [stlStats, setStlStats] = useState<STLStats | undefined>();
   const [objStats, setObjStats] = useState<OBJStats | undefined>();
   const [optimizationResult, setOptimizationResult] = useState<OptimizationResult | undefined>();
-  const [rawContent, setRawContent] = useState<string>('');
   const [error, setError] = useState<string>('');
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
 
   const handleFileSelect = useCallback(async (file: File) => {
     setIsProcessing(true);
     setError('');
+    setSaved(false);
     setGcodeStats(undefined);
     setStlStats(undefined);
     setObjStats(undefined);
@@ -47,11 +51,9 @@ export default function Home() {
 
       if (type === 'gcode') {
         const text = await file.text();
-        setRawContent(text);
         const stats = analyzeGCode(text, file.size);
         setGcodeStats(stats);
 
-        // Run optimization
         const options = tier === 'premium' ? PREMIUM_OPTIONS
           : tier === 'pro' ? PRO_OPTIONS
           : FREE_OPTIONS;
@@ -86,6 +88,47 @@ export default function Home() {
     URL.revokeObjectURL(url);
   }, [optimizationResult, fileName]);
 
+  const handleSaveToDashboard = useCallback(async () => {
+    if (!session?.access_token || !optimizationResult) return;
+    setSaving(true);
+
+    try {
+      const blob = new Blob([optimizationResult.optimizedContent], { type: 'text/plain' });
+      const file = new File([blob], fileName.replace(/\.[^.]+$/, '_optimized.gcode'));
+
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('metadata', JSON.stringify({
+        fileName,
+        fileType,
+        originalSize: optimizationResult.originalSize,
+        optimizedSize: optimizationResult.optimizedSize,
+        analysisData: gcodeStats || stlStats || objStats || null,
+        optimizationData: {
+          savingsPercent: optimizationResult.savingsPercent,
+          changes: optimizationResult.changes,
+        },
+      }));
+
+      const res = await fetch('/api/files', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.access_token}` },
+        body: formData,
+      });
+
+      if (res.ok) {
+        setSaved(true);
+      } else {
+        const { error } = await res.json();
+        setError(error || 'Failed to save file');
+      }
+    } catch (err) {
+      setError('Failed to save file to dashboard');
+    } finally {
+      setSaving(false);
+    }
+  }, [session, optimizationResult, fileName, fileType, gcodeStats, stlStats, objStats]);
+
   return (
     <div className="min-h-screen">
       {/* Header */}
@@ -108,6 +151,18 @@ export default function Home() {
           <nav className="flex items-center gap-4">
             <a href="#upload" className="text-sm text-gray-600 hover:text-gray-900">Upload</a>
             <a href="#pricing" className="text-sm text-gray-600 hover:text-gray-900">Pricing</a>
+            {!authLoading && (
+              user ? (
+                <>
+                  <a href="/dashboard" className="text-sm text-brand-600 font-medium hover:text-brand-700">Dashboard</a>
+                  <span className="text-xs px-2 py-1 rounded-full bg-brand-100 text-brand-700 font-medium capitalize">{tier}</span>
+                </>
+              ) : (
+                <a href="/auth" className="text-sm px-3 py-1.5 bg-brand-600 text-white rounded-lg hover:bg-brand-700 transition-colors font-medium">
+                  Sign In
+                </a>
+              )
+            )}
           </nav>
         </div>
       </header>
@@ -158,11 +213,42 @@ export default function Home() {
             />
 
             {optimizationResult && (
-              <OptimizationPanel
-                result={optimizationResult}
-                tier={tier}
-                onDownload={handleDownload}
-              />
+              <>
+                <OptimizationPanel
+                  result={optimizationResult}
+                  tier={tier}
+                  onDownload={handleDownload}
+                />
+
+                {/* Save to Dashboard */}
+                {user ? (
+                  <div className="flex items-center gap-3">
+                    <button
+                      onClick={handleSaveToDashboard}
+                      disabled={saving || saved}
+                      className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                        saved
+                          ? 'bg-green-100 text-green-700 border border-green-300'
+                          : 'bg-gray-900 text-white hover:bg-gray-800 disabled:opacity-50'
+                      }`}
+                    >
+                      {saved ? 'Saved to Dashboard' : saving ? 'Saving...' : 'Save to Dashboard'}
+                    </button>
+                    {saved && (
+                      <span className="text-xs text-gray-500">
+                        Available for {EXPIRY_DAYS[tier]} days.{' '}
+                        <a href="/dashboard" className="text-brand-600 hover:underline">View in Dashboard</a>
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="p-4 bg-gray-50 rounded-lg border border-gray-200">
+                    <p className="text-sm text-gray-600">
+                      <a href="/auth" className="text-brand-600 font-medium hover:underline">Sign in</a> to save files to your dashboard and access them later.
+                    </p>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
