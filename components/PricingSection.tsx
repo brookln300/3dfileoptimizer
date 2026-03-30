@@ -11,7 +11,7 @@ export default function PricingSection({ currentTier }: Props) {
     const config = TIERS[tier];
     if (!config.priceId) return;
 
-    const res = await fetch('/tools/api/checkout', {
+    const res = await fetch('/api/checkout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ priceId: config.priceId }),
